@@ -137,6 +137,58 @@ func (s *UCharStr) GetSubstring(start, end int) string {
 	return s.slice(start, end).GetString()
 }
 
+// CodePointToIndex returns the UTF-16 index of the code point at the 0-based code point offset |cp|.
+//
+// ICU takes UTF-16 indexes, which must not fall between the two halves of a surrogate pair. The result of this function
+// always falls on a code point boundary. Offsets that are negative
+// are returned unchanged, and offsets past the end of the string are returned as the same distance past the end of the
+// UTF-16 string, so that ICU's own range checks on them still apply.
+func (s *UCharStr) CodePointToIndex(cp int) int {
+	if cp <= 0 {
+		return cp
+	}
+	units := s.units()
+	i := 0
+	for ; cp > 0 && i < len(units); cp-- {
+		i += codePointWidth(units, i)
+	}
+	return i + cp
+}
+
+// IndexToCodePoint returns the 0-based code point offset of the UTF-16 index |idx|. It is the inverse of
+// CodePointToIndex for indexes within the string that fall on a code point boundary, such as those returned by ICU.
+// Negative indexes are returned unchanged.
+func (s *UCharStr) IndexToCodePoint(idx int) int {
+	if idx <= 0 {
+		return idx
+	}
+	units := s.units()
+	if idx > len(units) {
+		return idx - len(units) + s.IndexToCodePoint(len(units))
+	}
+	cp := 0
+	for i := 0; i < idx; cp++ {
+		i += codePointWidth(units, i)
+	}
+	return cp
+}
+
+// codePointWidth returns the number of UTF-16 code units in the code point starting at units[i].
+func codePointWidth(units []uint16, i int) int {
+	if utf16.IsSurrogate(rune(units[i])) && units[i] < 0xDC00 && i+1 < len(units) && units[i+1] >= 0xDC00 && units[i+1] < 0xE000 {
+		return 2
+	}
+	return 1
+}
+
+// units returns a view of the UTF-16 code units of s. It must not be used after s is modified or freed.
+func (s *UCharStr) units() []uint16 {
+	if s.len == 0 {
+		return nil
+	}
+	return unsafe.Slice((*uint16)(unsafe.Pointer(s.ptr)), s.len)
+}
+
 func (s *UCharStr) alloc(sz int) {
 	if sz < 64 {
 		sz = 64

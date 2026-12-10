@@ -201,3 +201,116 @@ func TestRegexSubstring(t *testing.T) {
 	require.Equal(t, "ghx", substr)
 	require.NoError(t, regex.Close())
 }
+
+// Positions are counted in characters (code points), but ICU works on UTF-16 code units. A character outside the
+// Basic Multilingual Plane is a surrogate pair in UTF-16, so a position after one must not be used directly as a
+// UTF-16 index.
+func TestRegexSupplementaryCharacters(t *testing.T) {
+	ctx := context.Background()
+	regex := CreateRegex(1024)
+	defer regex.Close()
+
+	t.Run("Replace", func(t *testing.T) {
+		for pos := 1; pos <= 4; pos++ {
+			require.NoError(t, regex.SetRegexString(ctx, `.*1$`, RegexFlags_Case_Insensitive))
+			require.NoError(t, regex.SetMatchString(ctx, "😀 a"))
+			res, err := regex.Replace(ctx, "x", pos, 0)
+			require.NoError(t, err)
+			require.Equal(t, "😀 a", res, "position %d", pos)
+
+			require.NoError(t, regex.SetRegexString(ctx, `.*-+`, RegexFlags_None))
+			require.NoError(t, regex.SetMatchString(ctx, "😀 a"))
+			res, err = regex.Replace(ctx, "x", pos, 0)
+			require.NoError(t, err)
+			require.Equal(t, "😀 a", res, "position %d", pos)
+		}
+
+		require.NoError(t, regex.SetRegexString(ctx, `[^b]`, RegexFlags_None))
+		require.NoError(t, regex.SetMatchString(ctx, "😀😀ab"))
+		res, err := regex.Replace(ctx, "x", 2, 1)
+		require.NoError(t, err)
+		require.Equal(t, "😀xab", res)
+		res, err = regex.Replace(ctx, "x", 3, 0)
+		require.NoError(t, err)
+		require.Equal(t, "😀😀xb", res)
+		res, err = regex.Replace(ctx, "x", 1, 0)
+		require.NoError(t, err)
+		require.Equal(t, "xxxb", res)
+	})
+
+	t.Run("Substring", func(t *testing.T) {
+		for pos := 1; pos <= 4; pos++ {
+			require.NoError(t, regex.SetRegexString(ctx, `.*1$`, RegexFlags_Case_Insensitive))
+			require.NoError(t, regex.SetMatchString(ctx, "😀 a"))
+			_, ok, err := regex.Substring(ctx, pos, 1)
+			require.NoError(t, err)
+			require.False(t, ok, "position %d", pos)
+
+			require.NoError(t, regex.SetRegexString(ctx, `.*-+`, RegexFlags_None))
+			require.NoError(t, regex.SetMatchString(ctx, "😀 a"))
+			_, ok, err = regex.Substring(ctx, pos, 1)
+			require.NoError(t, err)
+			require.False(t, ok, "position %d", pos)
+		}
+
+		require.NoError(t, regex.SetRegexString(ctx, `[^b]`, RegexFlags_None))
+		require.NoError(t, regex.SetMatchString(ctx, "😀😀ab"))
+		substr, ok, err := regex.Substring(ctx, 2, 1)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, "😀", substr)
+		substr, ok, err = regex.Substring(ctx, 3, 1)
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, "a", substr)
+	})
+
+	t.Run("IndexOf", func(t *testing.T) {
+		for pos := 1; pos <= 4; pos++ {
+			require.NoError(t, regex.SetRegexString(ctx, `.*1$`, RegexFlags_Case_Insensitive))
+			require.NoError(t, regex.SetMatchString(ctx, "😀 a"))
+			idx, err := regex.IndexOf(ctx, pos, 1, false)
+			require.NoError(t, err)
+			require.Equal(t, 0, idx, "position %d", pos)
+		}
+
+		require.NoError(t, regex.SetRegexString(ctx, `a`, RegexFlags_None))
+		require.NoError(t, regex.SetMatchString(ctx, "😀 a"))
+		for pos := 1; pos <= 3; pos++ {
+			idx, err := regex.IndexOf(ctx, pos, 1, false)
+			require.NoError(t, err)
+			require.Equal(t, 3, idx, "position %d", pos)
+			idx, err = regex.IndexOf(ctx, pos, 1, true)
+			require.NoError(t, err)
+			require.Equal(t, 4, idx, "position %d", pos)
+		}
+		idx, err := regex.IndexOf(ctx, 4, 1, false)
+		require.NoError(t, err)
+		require.Equal(t, 0, idx)
+
+		require.NoError(t, regex.SetRegexString(ctx, `😀`, RegexFlags_None))
+		require.NoError(t, regex.SetMatchString(ctx, "a😀😀b"))
+		idx, err = regex.IndexOf(ctx, 1, 2, false)
+		require.NoError(t, err)
+		require.Equal(t, 3, idx)
+		idx, err = regex.IndexOf(ctx, 3, 1, true)
+		require.NoError(t, err)
+		require.Equal(t, 4, idx)
+	})
+
+	t.Run("Matches", func(t *testing.T) {
+		require.NoError(t, regex.SetRegexString(ctx, `.*1$`, RegexFlags_Case_Insensitive))
+		require.NoError(t, regex.SetMatchString(ctx, "😀 a"))
+		for start := 0; start <= 3; start++ {
+			ok, err := regex.Matches(ctx, start, 0)
+			require.NoError(t, err)
+			require.False(t, ok, "start %d", start)
+		}
+
+		require.NoError(t, regex.SetRegexString(ctx, `^ a`, RegexFlags_None))
+		require.NoError(t, regex.SetMatchString(ctx, "😀 a"))
+		ok, err := regex.Matches(ctx, 1, 0)
+		require.NoError(t, err)
+		require.False(t, ok)
+	})
+}

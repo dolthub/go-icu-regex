@@ -34,16 +34,20 @@ type Regex interface {
 	SetMatchString(ctx context.Context, matchStr string) error
 	// IndexOf returns the index of the previously-set regex matching the previously-set match string. Must call
 	// SetRegexString and SetMatchString before this function. `endIndex` determines whether the returned index is at
-	// the beginning or end of the match. `start` and `occurrence` start at 1, not 0. Returns 0 if the index was not found.
+	// the beginning or end of the match. `start` and `occurrence` start at 1, not 0. `start` and the returned index count
+	// characters (Unicode code points). Returns 0 if the index was not found.
 	IndexOf(ctx context.Context, start int, occurrence int, endIndex bool) (int, error)
 	// Matches returns whether the previously-set regex matches the previously-set match string. Must call
-	// SetRegexString and SetMatchString before this function.
+	// SetRegexString and SetMatchString before this function. Unlike the other functions, `start` starts at 0. It counts
+	// characters (Unicode code points).
 	Matches(ctx context.Context, start int, occurrence int) (bool, error)
 	// Replace returns a new string with the replacement string occupying the matched portions of the match string,
-	// based on the regex. Position starts at 1, not 0. Must call SetRegexString and SetMatchString before this function.
+	// based on the regex. Position starts at 1, not 0, and counts characters (Unicode code points). Must call
+	// SetRegexString and SetMatchString before this function.
 	Replace(ctx context.Context, replacementStr string, position int, occurrence int) (string, error)
 	// Substring returns the match of the previously-set match string, using the previously-set regex. Must call
-	// SetRegexString and SetMatchString before this function. `start` and `occurrence` start at 1, not 0.
+	// SetRegexString and SetMatchString before this function. `start` and `occurrence` start at 1, not 0. `start`
+	// counts characters (Unicode code points).
 	Substring(ctx context.Context, start int, occurrence int) (string, bool, error)
 	// Close frees up the internal resources. This MUST be called, else a panic will occur at some non-deterministic time.
 	Close() error
@@ -171,7 +175,7 @@ func (pr *privateRegex) IndexOf(ctx context.Context, start int, occurrence int, 
 
 	// Look for a match
 	var errorCode icu.UErrorCode
-	ok := icu.Uregex_find(pr.regexPtr, start-1, &errorCode)
+	ok := icu.Uregex_find(pr.regexPtr, pr.matchStr.CodePointToIndex(start-1), &errorCode)
 	for i := 1; i < occurrence && ok; i++ {
 		ok = icu.Uregex_findNext(pr.regexPtr, &errorCode)
 	}
@@ -192,7 +196,7 @@ func (pr *privateRegex) IndexOf(ctx context.Context, start int, occurrence int, 
 		return 0, fmt.Errorf("unexpected UErrorCode from uregex_find/uregex_findNext: %d", errorCode)
 	}
 
-	return index + 1, nil
+	return pr.matchStr.IndexToCodePoint(index) + 1, nil
 }
 
 // Matches implements the interface Regex.
@@ -209,7 +213,7 @@ func (pr *privateRegex) Matches(ctx context.Context, start int, occurrence int) 
 
 	// Return if we found a match
 	var errorCode icu.UErrorCode
-	ok = icu.Uregex_find(pr.regexPtr, start, &errorCode)
+	ok = icu.Uregex_find(pr.regexPtr, pr.matchStr.CodePointToIndex(start), &errorCode)
 	for i := 1; i < occurrence && ok; i++ {
 		ok = icu.Uregex_findNext(pr.regexPtr, &errorCode)
 	}
@@ -231,7 +235,7 @@ func (pr *privateRegex) Replace(ctx context.Context, replacement string, start i
 		return "", ErrMatchNotYetSet.New()
 	}
 
-	return icu.Replace(pr.regexPtr, replacement, &pr.matchStr, start-1, occurrence), nil
+	return icu.Replace(pr.regexPtr, replacement, &pr.matchStr, pr.matchStr.CodePointToIndex(start-1), occurrence), nil
 }
 
 // Substring implements the interface Regex.
@@ -248,7 +252,7 @@ func (pr *privateRegex) Substring(ctx context.Context, start int, occurrence int
 
 	// Look for a match
 	var errorCode icu.UErrorCode
-	ok := icu.Uregex_find(pr.regexPtr, start-1, &errorCode)
+	ok := icu.Uregex_find(pr.regexPtr, pr.matchStr.CodePointToIndex(start-1), &errorCode)
 	for i := 1; i < occurrence && ok; i++ {
 		ok = icu.Uregex_findNext(pr.regexPtr, &errorCode)
 	}
