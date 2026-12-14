@@ -53,7 +53,15 @@ static void appendTail(URegularExpression* m_re, std::u16string& m_replace_buffe
 extern "C" {
 #endif
 
-UChar* replace(URegularExpression* regexp, UChar* replacement, int replacementLen, UChar* original, int originalSize, int start, int occurrence, int* returnSize) {
+static UBool stopFlagCallback(const void* context, int32_t steps) {
+	return __atomic_load_n(static_cast<const int*>(context), __ATOMIC_RELAXED) == 0;
+}
+
+void set_stop_flag(URegularExpression* regexp, const int* flag, UErrorCode* status) {
+	uregex_setMatchCallback(regexp, stopFlagCallback, flag, status);
+}
+
+UChar* replace(URegularExpression* regexp, UChar* replacement, int replacementLen, UChar* original, int originalSize, int start, int occurrence, int* returnSize, UErrorCode* status) {
 	*returnSize = originalSize;
 	UErrorCode m_error_code = U_ZERO_ERROR;
 	std::u16string m_replace_buffer;
@@ -64,7 +72,8 @@ UChar* replace(URegularExpression* regexp, UChar* replacement, int replacementLe
 		end_of_previous_match = uregex_end(regexp, 0, &m_error_code);
 		found = uregex_findNext(regexp, &m_error_code);
 	}
-	if (!found && U_SUCCESS(m_error_code)) { return original; }
+	if (U_FAILURE(m_error_code)) { *status = m_error_code; return original; }
+	if (!found) { return original; }
 	m_replace_buffer.resize(originalSize);
 	appendHead(regexp, m_replace_buffer, m_replace_buffer_pos, &m_error_code, std::max(end_of_previous_match, start));
 	if (found) {
@@ -73,6 +82,7 @@ UChar* replace(URegularExpression* regexp, UChar* replacement, int replacementLe
 		} while (occurrence == 0 && uregex_findNext(regexp, &m_error_code));
 	}
 	appendTail(regexp, m_replace_buffer, m_replace_buffer_pos, &m_error_code);
+	if (U_FAILURE(m_error_code)) { *status = m_error_code; return original; }
 	m_replace_buffer.resize(m_replace_buffer_pos);
 	UChar* returnStr = static_cast<UChar*>(malloc(m_replace_buffer.size() * sizeof(UChar)));
 	memcpy(returnStr, m_replace_buffer.data(), m_replace_buffer.size() * sizeof(UChar));

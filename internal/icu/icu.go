@@ -6,12 +6,14 @@ package icu
 // #cgo windows,icu_static LDFLAGS: -lsicuin -lsicuuc -lsicudt
 // #cgo windows,!icu_static LDFLAGS: -licuin -licuuc -licudt
 // #include "unicode/uregex.h"
+// #include "unicode/utypes.h"
 // #include <stdlib.h>
 // #include "file.h"
 import "C"
 
 import (
 	"runtime"
+	"sync/atomic"
 	"unicode/utf16"
 	"unsafe"
 )
@@ -85,13 +87,85 @@ func Uregex_setText(regex *URegularExpression, str *UCharStr, uerr *UErrorCode) 
 	}
 }
 
-func Replace(regex *URegularExpression, replacement string, original *UCharStr, start int, occurrence int) string {
+func Uregex_setTimeLimit(regex *URegularExpression, limit int32, uerr *UErrorCode) {
+	var ec C.UErrorCode
+	C.uregex_setTimeLimit(regex.ptr, C.int32_t(limit), &ec)
+	if uerr != nil {
+		*uerr = UErrorCode(ec)
+	}
+}
+
+func Uregex_setStackLimit(regex *URegularExpression, limit int32, uerr *UErrorCode) {
+	var ec C.UErrorCode
+	C.uregex_setStackLimit(regex.ptr, C.int32_t(limit), &ec)
+	if uerr != nil {
+		*uerr = UErrorCode(ec)
+	}
+}
+
+// Uregex_setStopFlag makes matching with |regex| stop with U_REGEX_STOPPED_BY_CALLER while |flag| is set. ICU checks
+// the flag every 10,000 match steps, from C. |flag| must not be freed while |regex| is in use.
+func Uregex_setStopFlag(regex *URegularExpression, flag *StopFlag, uerr *UErrorCode) {
+	var ec C.UErrorCode
+	C.set_stop_flag(regex.ptr, flag.ptr, &ec)
+	if uerr != nil {
+		*uerr = UErrorCode(ec)
+	}
+}
+
+// StopFlag is a flag in C memory, so that ICU can keep a pointer to it between calls.
+type StopFlag struct {
+	ptr     *C.int
+	cleanup runtime.Cleanup
+}
+
+func NewStopFlag() *StopFlag {
+	f := &StopFlag{ptr: (*C.int)(C.calloc(1, C.sizeof_int))}
+	f.cleanup = runtime.AddCleanup(f, func(ptr *C.int) {
+		C.free(unsafe.Pointer(ptr))
+	}, f.ptr)
+	return f
+}
+
+// Set sets or clears the flag. It may be called concurrently with a match that reads the flag.
+func (f *StopFlag) Set(stop bool) {
+	var v int32
+	if stop {
+		v = 1
+	}
+	atomic.StoreInt32((*int32)(unsafe.Pointer(f.ptr)), v)
+}
+
+func (f *StopFlag) Free() {
+	f.cleanup.Stop()
+	C.free(unsafe.Pointer(f.ptr))
+	f.ptr = nil
+}
+
+// ErrorName returns ICU's name for |code|, such as "U_INDEX_OUTOFBOUNDS_ERROR".
+func ErrorName(code UErrorCode) string {
+	return C.GoString(C.u_errorName(C.UErrorCode(code)))
+}
+
+const (
+	U_INDEX_OUTOFBOUNDS_ERROR UErrorCode = C.U_INDEX_OUTOFBOUNDS_ERROR
+	U_REGEX_STACK_OVERFLOW    UErrorCode = C.U_REGEX_STACK_OVERFLOW
+	U_REGEX_TIME_OUT          UErrorCode = C.U_REGEX_TIME_OUT
+	U_REGEX_STOPPED_BY_CALLER UErrorCode = C.U_REGEX_STOPPED_BY_CALLER
+)
+
+// Replace returns |original| with matches of |regex| replaced. On an ICU error it sets |uerr| and returns |original|.
+func Replace(regex *URegularExpression, replacement string, original *UCharStr, start int, occurrence int, uerr *UErrorCode) string {
 	var replacementStr UCharStr
 	replacementStr.SetString(replacement)
 	defer replacementStr.Free()
 	var res UCharStr
 	var resLen C.int
-	res.ptr = C.replace(regex.ptr, replacementStr.ptr, C.int(replacementStr.len), original.ptr, C.int(original.len), C.int(start), C.int(occurrence), &resLen)
+	var ec C.UErrorCode
+	res.ptr = C.replace(regex.ptr, replacementStr.ptr, C.int(replacementStr.len), original.ptr, C.int(original.len), C.int(start), C.int(occurrence), &resLen, &ec)
+	if uerr != nil {
+		*uerr = UErrorCode(ec)
+	}
 	res.len = int(resLen)
 	if res.ptr != original.ptr {
 		// replace will not allocate if there is no match, returning original instead.
@@ -216,8 +290,8 @@ func (s *UCharStr) Free() {
 func (s *UCharStr) slice(start, end int) *UCharStr {
 	// slice never owns the storage and must not outlive the owning *UCharStr, including a SetString called on it.
 	var res UCharStr
-	res.len = end-start
-	res.ptr = (*C.UChar)(unsafe.Pointer(uintptr(unsafe.Pointer(s.ptr)) + 2 * uintptr(start)))
+	res.len = end - start
+	res.ptr = (*C.UChar)(unsafe.Pointer(uintptr(unsafe.Pointer(s.ptr)) + 2*uintptr(start)))
 	return &res
 }
 
