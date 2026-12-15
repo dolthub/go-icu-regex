@@ -25,6 +25,9 @@ import (
 
 // Regex is an interface that wraps around the ICU library, exposing ICU's regular expression functionality. It is
 // imperative that Regex is closed once it is finished.
+//
+// The matching operations (IndexOf, Matches, Replace and Substring) stop and return context.Cause(ctx) once their
+// |ctx| is done, whatever the limits given to SetLimits.
 type Regex interface {
 	// SetRegexString sets the string that will later be matched against. This must be called at least once before any other
 	// calls are made (except for Close).
@@ -49,6 +52,11 @@ type Regex interface {
 	// SetRegexString and SetMatchString before this function. `start` and `occurrence` start at 1, not 0. `start`
 	// counts characters (Unicode code points).
 	Substring(ctx context.Context, start int, occurrence int) (string, bool, error)
+	// SetLimits sets ICU's limits on matching with this regex, for the current regex and those set later.
+	// |timeLimit| is in steps of ICU's match engine, typically on the order of a millisecond each. |stackLimit| is the
+	// size of the backtrack stack in bytes. 0 means no limit for either. A match that exceeds them returns ErrTimeOut
+	// or ErrStackOverflow. Without a call to SetLimits, ICU's defaults apply: no time limit and an 8MB stack.
+	SetLimits(timeLimit int32, stackLimit int32) error
 	// Close frees up the internal resources. This MUST be called, else a panic will occur at some non-deterministic time.
 	Close() error
 }
@@ -60,6 +68,10 @@ var (
 	ErrMatchNotYetSet = errors.NewKind("SetMatchString must be called as there is nothing to match against")
 	// ErrInvalidRegex is returned when an invalid regex is given
 	ErrInvalidRegex = errors.NewKind("the given regular expression is invalid")
+	// ErrTimeOut is returned when a match exceeds the time limit given to SetLimits.
+	ErrTimeOut = errors.NewKind("Timeout exceeded in regular expression match.")
+	// ErrStackOverflow is returned when a match exceeds the stack limit given to SetLimits.
+	ErrStackOverflow = errors.NewKind("Overflow in the regular expression backtrack stack.")
 )
 
 // RegexFlags are flags to define the behavior of the regular expression. Use OR (|) to combine flags. All flag values
@@ -118,6 +130,17 @@ type privateRegex struct {
 	regexStr icu.UCharStr
 	matchStr icu.UCharStr
 	matchSet bool
+
+	limitsSet  bool
+	timeLimit  int32
+	stackLimit int32
+
+	// stop is polled by ICU while matching. It is set once the watched context is done.
+	stop *icu.StopFlag
+	// watched is the Done channel of the context that sets |stop|, and unwatch stops watching it. The watch is kept
+	// across matches, since a regex is typically used many times under the same context.
+	watched <-chan struct{}
+	unwatch func()
 }
 
 var _ Regex = (*privateRegex)(nil)
@@ -139,7 +162,98 @@ func (pr *privateRegex) SetRegexString(ctx context.Context, regexStr string, fla
 		return ErrInvalidRegex.New()
 	}
 	pr.regexPtr = regex
+	if pr.stop == nil {
+		pr.stop = icu.NewStopFlag()
+	}
+	icu.Uregex_setStopFlag(regex, pr.stop, &errorCode)
+	if errorCode > 0 {
+		return fmt.Errorf("unexpected UErrorCode from uregex_setMatchCallback: %d", errorCode)
+	}
+	if pr.limitsSet {
+		return pr.applyLimits()
+	}
 	return nil
+}
+
+// SetLimits implements the interface Regex.
+func (pr *privateRegex) SetLimits(timeLimit int32, stackLimit int32) error {
+	if timeLimit < 0 || stackLimit < 0 {
+		return fmt.Errorf("regex limits must not be negative: time limit %d, stack limit %d", timeLimit, stackLimit)
+	}
+	pr.limitsSet = true
+	pr.timeLimit = timeLimit
+	pr.stackLimit = stackLimit
+	if pr.regexPtr != nil {
+		return pr.applyLimits()
+	}
+	return nil
+}
+
+func (pr *privateRegex) applyLimits() error {
+	var errorCode icu.UErrorCode
+	icu.Uregex_setTimeLimit(pr.regexPtr, pr.timeLimit, &errorCode)
+	if errorCode > 0 {
+		return fmt.Errorf("unexpected UErrorCode from uregex_setTimeLimit: %d", errorCode)
+	}
+	icu.Uregex_setStackLimit(pr.regexPtr, pr.stackLimit, &errorCode)
+	if errorCode > 0 {
+		return fmt.Errorf("unexpected UErrorCode from uregex_setStackLimit: %d", errorCode)
+	}
+	return nil
+}
+
+// watch makes |pr.stop| follow |ctx|, so that a match stops once |ctx| is done.
+func (pr *privateRegex) watch(ctx context.Context) {
+	var done <-chan struct{}
+	if ctx != nil {
+		done = ctx.Done()
+	}
+	if done == pr.watched {
+		return
+	}
+	pr.stopWatching()
+	if done == nil {
+		return
+	}
+	fired := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		pr.stop.Set(true)
+		close(fired)
+	})
+	pr.watched = done
+	pr.unwatch = func() {
+		if !stop() {
+			// Wait, so that a late Set(true) can't stop a match under the next context.
+			<-fired
+		}
+	}
+}
+
+func (pr *privateRegex) stopWatching() {
+	if pr.unwatch != nil {
+		pr.unwatch()
+		pr.unwatch = nil
+	}
+	pr.watched = nil
+	if pr.stop != nil {
+		pr.stop.Set(false)
+	}
+}
+
+// matchError returns the error for an ICU error code from a matching operation, or nil if there was no error.
+func matchError(ctx context.Context, errorCode icu.UErrorCode, op string) error {
+	switch {
+	case errorCode <= 0:
+		return nil
+	case errorCode == icu.U_REGEX_TIME_OUT:
+		return ErrTimeOut.New()
+	case errorCode == icu.U_REGEX_STACK_OVERFLOW:
+		return ErrStackOverflow.New()
+	case errorCode == icu.U_REGEX_STOPPED_BY_CALLER && ctx != nil && context.Cause(ctx) != nil:
+		return context.Cause(ctx)
+	default:
+		return fmt.Errorf("unexpected UErrorCode from %s: %d (%s)", op, errorCode, icu.ErrorName(errorCode))
+	}
 }
 
 // SetMatchString implements the interface Regex.
@@ -175,9 +289,17 @@ func (pr *privateRegex) IndexOf(ctx context.Context, start int, occurrence int, 
 
 	// Look for a match
 	var errorCode icu.UErrorCode
+	pr.watch(ctx)
 	ok := icu.Uregex_find(pr.regexPtr, pr.matchStr.CodePointToIndex(start-1), &errorCode)
 	for i := 1; i < occurrence && ok; i++ {
 		ok = icu.Uregex_findNext(pr.regexPtr, &errorCode)
+	}
+	if errorCode == icu.U_INDEX_OUTOFBOUNDS_ERROR {
+		// A start past the end of the string finds no match.
+		return 0, nil
+	}
+	if err := matchError(ctx, errorCode, "uregex_find/uregex_findNext"); err != nil {
+		return 0, err
 	}
 	if !ok {
 		return 0, nil
@@ -193,7 +315,7 @@ func (pr *privateRegex) IndexOf(ctx context.Context, start int, occurrence int, 
 		index = int(index32)
 	}
 	if errorCode > 0 {
-		return 0, fmt.Errorf("unexpected UErrorCode from uregex_find/uregex_findNext: %d", errorCode)
+		return 0, fmt.Errorf("unexpected UErrorCode from uregex_start/uregex_end: %d", errorCode)
 	}
 
 	return pr.matchStr.IndexToCodePoint(index) + 1, nil
@@ -213,14 +335,15 @@ func (pr *privateRegex) Matches(ctx context.Context, start int, occurrence int) 
 
 	// Return if we found a match
 	var errorCode icu.UErrorCode
+	pr.watch(ctx)
 	ok = icu.Uregex_find(pr.regexPtr, pr.matchStr.CodePointToIndex(start), &errorCode)
 	for i := 1; i < occurrence && ok; i++ {
 		ok = icu.Uregex_findNext(pr.regexPtr, &errorCode)
 	}
-	if errorCode > 0 {
-		return false, fmt.Errorf("unexpected UErrorCode from uregex_find/uregex_findNext: %d", errorCode)
+	if err := matchError(ctx, errorCode, "uregex_find/uregex_findNext"); err != nil {
+		return false, err
 	}
-	return ok, err
+	return ok, nil
 }
 
 // Replace implements the interface Regex.
@@ -235,7 +358,13 @@ func (pr *privateRegex) Replace(ctx context.Context, replacement string, start i
 		return "", ErrMatchNotYetSet.New()
 	}
 
-	return icu.Replace(pr.regexPtr, replacement, &pr.matchStr, pr.matchStr.CodePointToIndex(start-1), occurrence), nil
+	var errorCode icu.UErrorCode
+	pr.watch(ctx)
+	res := icu.Replace(pr.regexPtr, replacement, &pr.matchStr, pr.matchStr.CodePointToIndex(start-1), occurrence, &errorCode)
+	if err := matchError(ctx, errorCode, "replace"); err != nil {
+		return "", err
+	}
+	return res, nil
 }
 
 // Substring implements the interface Regex.
@@ -252,9 +381,17 @@ func (pr *privateRegex) Substring(ctx context.Context, start int, occurrence int
 
 	// Look for a match
 	var errorCode icu.UErrorCode
+	pr.watch(ctx)
 	ok := icu.Uregex_find(pr.regexPtr, pr.matchStr.CodePointToIndex(start-1), &errorCode)
 	for i := 1; i < occurrence && ok; i++ {
 		ok = icu.Uregex_findNext(pr.regexPtr, &errorCode)
+	}
+	if errorCode == icu.U_INDEX_OUTOFBOUNDS_ERROR {
+		// A start past the end of the string finds no match.
+		return "", false, nil
+	}
+	if err := matchError(ctx, errorCode, "uregex_find/uregex_findNext"); err != nil {
+		return "", false, err
 	}
 	if !ok {
 		return "", false, nil
@@ -264,7 +401,7 @@ func (pr *privateRegex) Substring(ctx context.Context, start int, occurrence int
 	idxStart := icu.Uregex_start(pr.regexPtr, 0, &errorCode)
 	idxEnd := icu.Uregex_end(pr.regexPtr, 0, &errorCode)
 	if errorCode > 0 {
-		return "", false, fmt.Errorf("unexpected UErrorCode from uregex_find/uregex_findNext: %d", errorCode)
+		return "", false, fmt.Errorf("unexpected UErrorCode from uregex_start/uregex_end: %d", errorCode)
 	}
 
 	return pr.matchStr.GetSubstring(int(idxStart), int(idxEnd)), true, nil
@@ -278,6 +415,11 @@ func (pr *privateRegex) Close() (err error) {
 	if pr.regexPtr != nil {
 		pr.regexPtr.Free()
 		pr.regexPtr = nil
+	}
+	pr.stopWatching()
+	if pr.stop != nil {
+		pr.stop.Free()
+		pr.stop = nil
 	}
 	pr.matchStr.Free()
 	pr.regexStr.Free()
